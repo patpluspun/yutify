@@ -2,6 +2,7 @@ services:
   yutify-radio:
     build: .
     container_name: yutify-discord-radio
+    # network_mode: host
     restart: unless-stopped
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN}

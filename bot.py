@@ -7,6 +7,9 @@ import discord
 from discord.ext import commands
 from mutagen import File as MutagenFile
 
+if not discord.opus.is_loaded():
+    discord.opus.load_opus("libopus.so.0")
+
 # --- ENV CONFIGURATION ---
 TOKEN = os.getenv("DISCORD_TOKEN", "")
 VOICE_CHANNEL_ID = int(os.getenv("VOICE_CHANNEL_ID", "0"))
@@ -148,7 +151,24 @@ class RadioBot(commands.Bot):
             print(f"ERROR: Voice channel {VOICE_CHANNEL_ID} not found.")
             return
         if self.vc is None or not self.vc.is_connected():
-            self.vc = await channel.connect(self_deaf=True)
+            self.vc = await channel.connect(self_deaf=False)
+            print(f"Joined voice channel: {channel.name}")
+
+    async def ensure_connected(self):
+        channel = self.get_channel(VOICE_CHANNEL_ID)
+        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            print(f"ERROR: Voice channel {VOICE_CHANNEL_ID} not found.")
+            return
+        if self.vc is None or not self.vc.is_connected():
+            perms = channel.permissions_for(channel.guild.me)
+            print(f"Channel type: {type(channel).__name__} | connect={perms.connect}, speak={perms.speak}, use_voice_activation={perms.use_voice_activation}")
+            self.vc = await channel.connect(self_deaf=False)
+            if channel.guild.me.voice and channel.guild.me.voice.suppress:
+                try:
+                    await channel.guild.me.edit(suppress=False)
+                    print("Cleared voice suppress state.")
+                except Exception as e:
+                    print(f"Could not clear suppress: {e}")
             print(f"Joined voice channel: {channel.name}")
 
     async def play_next(self):
@@ -165,7 +185,10 @@ class RadioBot(commands.Bot):
                 return
             self.current_track = self.queue.pop(0)
 
-        source = discord.FFmpegPCMAudio(str(self.current_track.path))
+        source = discord.FFmpegPCMAudio(
+            str(self.current_track.path),
+            options="-vn -map 0:a:0"
+        )
         self.vc.play(
             source,
             after=lambda err: asyncio.run_coroutine_threadsafe(self.on_track_end(err), self.loop)
@@ -174,7 +197,7 @@ class RadioBot(commands.Bot):
 
         if CONTROL_CHANNEL_ID:
             ch = self.get_channel(CONTROL_CHANNEL_ID)
-            if isinstance(ch, discord.TextChannel):
+            if isinstance(ch, discord.abc.Messageable):
                 embed = discord.Embed(
                     title="🎶 Now Playing",
                     description=f"**{self.current_track.display_name}**\nAlbum: `{self.current_track.album or 'Unknown'}`",
@@ -257,5 +280,7 @@ async def reload(ctx):
     bot.refill_queue()
     await ctx.send(f"Reloaded **{len(bot.library)}** tracks.")
 
-
+# import logging
+# logging.basicConfig(level=logging.DEBUG)
+# bot.run(TOKEN, log_level=logging.DEBUG)
 bot.run(TOKEN)
