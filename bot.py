@@ -1,4 +1,5 @@
 import os
+import re
 import random
 import asyncio
 from pathlib import Path
@@ -19,6 +20,7 @@ PLAYLIST_FILE = os.getenv("PLAYLIST_FILE", "").strip()
 SHUFFLE_ON_START = os.getenv("SHUFFLE_ON_START", "true").lower() == "true"
 
 AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".opus"}
+DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_")
 
 
 @dataclass
@@ -27,6 +29,7 @@ class Track:
     title: str
     artist: str
     album: str
+    date: str
 
     @property
     def display_name(self) -> str:
@@ -36,22 +39,28 @@ class Track:
 
 
 def read_metadata(file_path: Path) -> Track:
-    title, artist, album = file_path.stem, "", ""
+    title, artist, album, date = file_path.stem, "", "", ""
     try:
         audio = MutagenFile(file_path, easy=True)
         if audio:
             title = audio.get("title", [title])[0]
             artist = audio.get("artist", [""])[0]
             album = audio.get("album", [""])[0]
+            date = str(audio.get("date", [""])[0])
     except Exception:
         pass
-    return Track(path=file_path, title=title, artist=artist, album=album)
+
+    if not date:
+        m = DATE_PREFIX_RE.match(file_path.name)
+        if m:
+            date = m.group(1)
+
+    return Track(path=file_path, title=title, artist=artist, album=album, date=date)
 
 
 def load_library() -> list[Track]:
     tracks: list[Track] = []
 
-    # 1. Load from .m3u playlist if configured
     if PLAYLIST_FILE:
         m3u_path = Path(PLAYLIST_FILE)
         if not m3u_path.is_absolute():
@@ -63,7 +72,6 @@ def load_library() -> list[Track]:
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    # Normalize Windows backslashes if .m3u was generated on Windows
                     clean_line = line.replace("\\", "/")
                     entry = Path(clean_line)
                     if not entry.is_absolute():
@@ -74,7 +82,6 @@ def load_library() -> list[Track]:
                 print(f"Loaded {len(tracks)} tracks from playlist: {m3u_path}")
                 return tracks
 
-    # 2. Fallback: scan entire MUSIC_DIR recursively
     for p in MUSIC_DIR.rglob("*"):
         if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
             tracks.append(read_metadata(p))
@@ -117,6 +124,31 @@ class PlayerControls(discord.ui.View):
         await interaction.response.send_message("🔀 Shuffled remaining queue.", ephemeral=True)
 
 
+class PlayNowButton(discord.ui.Button):
+    def __init__(self, index: int, track: Track, radio: "RadioBot"):
+        super().__init__(
+            label=f"▶ {index}",
+            style=discord.ButtonStyle.success,
+            row=(index - 1) // 5
+        )
+        self.track = track
+        self.radio = radio
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            f"▶️ Playing now: **{self.track.display_name}** ({self.track.date or 'No Date'})",
+            ephemeral=True
+        )
+        await self.radio.play_immediately(self.track)
+
+
+class SearchResultsView(discord.ui.View):
+    def __init__(self, matches: list[Track], radio: "RadioBot"):
+        super().__init__(timeout=300)
+        for idx, track in enumerate(matches[:10], start=1):
+            self.add_item(PlayNowButton(idx, track, radio))
+
+
 class RadioBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -147,29 +179,21 @@ class RadioBot(commands.Bot):
 
     async def ensure_connected(self):
         channel = self.get_channel(VOICE_CHANNEL_ID)
-        if not isinstance(channel, discord.VoiceChannel):
+        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
             print(f"ERROR: Voice channel {VOICE_CHANNEL_ID} not found.")
             return
         if self.vc is None or not self.vc.is_connected():
             self.vc = await channel.connect(self_deaf=False)
             print(f"Joined voice channel: {channel.name}")
 
-    async def ensure_connected(self):
-        channel = self.get_channel(VOICE_CHANNEL_ID)
-        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
-            print(f"ERROR: Voice channel {VOICE_CHANNEL_ID} not found.")
-            return
-        if self.vc is None or not self.vc.is_connected():
-            perms = channel.permissions_for(channel.guild.me)
-            print(f"Channel type: {type(channel).__name__} | connect={perms.connect}, speak={perms.speak}, use_voice_activation={perms.use_voice_activation}")
-            self.vc = await channel.connect(self_deaf=False)
-            if channel.guild.me.voice and channel.guild.me.voice.suppress:
-                try:
-                    await channel.guild.me.edit(suppress=False)
-                    print("Cleared voice suppress state.")
-                except Exception as e:
-                    print(f"Could not clear suppress: {e}")
-            print(f"Joined voice channel: {channel.name}")
+    async def play_immediately(self, track: Track):
+        """Inserts track at the front of the queue and starts playing it immediately."""
+        await self.ensure_connected()
+        self.priority_queue.insert(0, track)
+        if self.vc and (self.vc.is_playing() or self.vc.is_paused()):
+            self.vc.stop()
+        else:
+            await self.play_next()
 
     async def play_next(self):
         await self.ensure_connected()
@@ -193,14 +217,18 @@ class RadioBot(commands.Bot):
             source,
             after=lambda err: asyncio.run_coroutine_threadsafe(self.on_track_end(err), self.loop)
         )
-        print(f"Now playing: {self.current_track.display_name}")
+        print(f"Now playing: {self.current_track.display_name} [{self.current_track.date or 'No Date'}]")
 
         if CONTROL_CHANNEL_ID:
             ch = self.get_channel(CONTROL_CHANNEL_ID)
             if isinstance(ch, discord.abc.Messageable):
                 embed = discord.Embed(
                     title="🎶 Now Playing",
-                    description=f"**{self.current_track.display_name}**\nAlbum: `{self.current_track.album or 'Unknown'}`",
+                    description=(
+                        f"**{self.current_track.display_name}**\n"
+                        f"Album: `{self.current_track.album or 'Unknown'}` • "
+                        f"Date: `{self.current_track.date or 'Unknown'}`"
+                    ),
                     color=discord.Color.blurple()
                 )
                 await ch.send(embed=embed, view=PlayerControls(self))
@@ -221,7 +249,6 @@ class RadioBot(commands.Bot):
         if member.bot:
             return
 
-        # Reconnect if the bot was disconnected
         if not self.vc or not self.vc.is_connected():
             await self.ensure_connected()
 
@@ -242,35 +269,84 @@ class RadioBot(commands.Bot):
 bot = RadioBot()
 
 
+def find_tracks(query: str) -> list[Track]:
+    q = query.lower()
+    return [
+        t for t in bot.library
+        if q in t.title.lower()
+        or q in t.artist.lower()
+        or q in t.album.lower()
+        or q in t.date.lower()
+        or q in t.path.name.lower()
+    ]
+
+
 @bot.command()
 async def search(ctx, *, query: str):
-    """Search by ID3 title, artist, album, or filename."""
-    q = query.lower()
-    matches = [
-        t for t in bot.library
-        if q in t.title.lower() or q in t.artist.lower() or q in t.album.lower() or q in t.path.name.lower()
-    ]
+    """Search by ID3 title, artist, album, date, or filename with Play Now buttons."""
+    matches = find_tracks(query)
     if not matches:
         return await ctx.send(f"No matches for `{query}`.")
-    lines = [f"`{i+1}.` {t.display_name} *({t.album or 'No Album'})*" for i, t in enumerate(matches[:10])]
-    await ctx.send("\n".join(lines))
+
+    shown = matches[:10]
+    lines = [
+        f"`{i}.` **{t.display_name}** • `{t.date or 'No Date'}` *({t.album or 'No Album'})*"
+        for i, t in enumerate(shown, start=1)
+    ]
+    if len(matches) > 10:
+        lines.append(f"*...showing 10 of {len(matches)} matches. Refine your search to narrow results.*")
+
+    await ctx.send("\n".join(lines), view=SearchResultsView(shown, bot))
 
 
 @bot.command()
 async def play(ctx, *, query: str):
     """Queues the first ID3/filename match to play next."""
-    q = query.lower()
-    matches = [
-        t for t in bot.library
-        if q in t.title.lower() or q in t.artist.lower() or q in t.album.lower() or q in t.path.name.lower()
-    ]
+    matches = find_tracks(query)
     if not matches:
         return await ctx.send(f"No matches for `{query}`.")
     track = matches[0]
     bot.priority_queue.append(track)
-    await ctx.send(f"Queued next: **{track.display_name}**")
+    await ctx.send(f"Queued next: **{track.display_name}** (`{track.date or 'No Date'}`)")
     if bot.vc and not bot.vc.is_playing() and not bot.vc.is_paused() and bot.human_count() > 0:
         await bot.play_next()
+
+
+@bot.command()
+async def queue(ctx):
+    """Displays the currently playing track and the next 10 tracks in the queue."""
+    lines: list[str] = []
+
+    if bot.current_track:
+        status = "⏸ Paused" if (bot.vc and bot.vc.is_paused()) else "🎶 Now Playing"
+        lines.append(
+            f"**{status}:** **{bot.current_track.display_name}** • `{bot.current_track.date or 'No Date'}`"
+        )
+    else:
+        lines.append("**Now Playing:** *Nothing*")
+
+    upcoming: list[tuple[Track, bool]] = [(t, True) for t in bot.priority_queue]
+    remaining_slots = max(0, 10 - len(upcoming))
+    upcoming.extend((t, False) for t in bot.queue[:remaining_slots])
+
+    if not upcoming:
+        lines.append("*The upcoming queue is empty.*")
+    else:
+        lines.append("**Up Next:**")
+        for i, (t, is_requested) in enumerate(upcoming, start=1):
+            badge = " *(Requested)*" if is_requested else ""
+            lines.append(f"`{i}.` **{t.display_name}** • `{t.date or 'No Date'}`{badge}")
+
+        total_remaining = len(bot.priority_queue) + len(bot.queue)
+        if total_remaining > len(upcoming):
+            lines.append(f"*...and {total_remaining - len(upcoming)} more tracks in rotation.*")
+
+    embed = discord.Embed(
+        title="📻 Radio Queue",
+        description="".join(lines),
+        color=discord.Color.blurple()
+    )
+    await ctx.send(embed=embed)
 
 
 @bot.command()
