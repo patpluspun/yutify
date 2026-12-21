@@ -1,0 +1,18 @@
+services:
+  yutify-radio:
+    build: .
+    container_name: yutify-discord-radio
+    # network_mode: host
+    restart: unless-stopped
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN}
+      VOICE_CHANNEL_ID: ${VOICE_CHANNEL_ID}
+      # Optional: channel where the bot posts the interactive player card
+      CONTROL_TEXT_CHANNEL_ID: ${CONTROL_TEXT_CHANNEL_ID}
+      MUSIC_DIR: "/music"
+      # Optional: path relative to MUSIC_DIR (e.g., "playlists/chill.m3u")
+      PLAYLIST_FILE: ${PLAYLIST_FILE}
+      SHUFFLE_ON_START: ${SHUFFLE_ON_START}
+    volumes:
+      # Replace the left side with your actual host music folder path
+      - ${HOST_MUSIC_DIR}:/music:ro
